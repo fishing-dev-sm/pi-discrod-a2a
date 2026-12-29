@@ -833,7 +833,7 @@ test("pi-discord E2E + all failure modes", async () => {
           messageId: "noise-empty-1",
           channelId: "ch-other",
           authorId: "bot-colleague-999",
-          authorName: "Orca",
+          authorName: "PeerStatusBot",
           authorIsBot: true,
           content: "",
           attachments: [],
