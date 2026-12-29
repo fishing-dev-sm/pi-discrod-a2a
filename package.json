@@ -1,0 +1,48 @@
+{
+  "name": "pi-discord",
+  "version": "0.1.0",
+  "description": "Discord A2A group awareness and messaging plugin for Pi SOLO/LEADER sessions (native Pi + pi-agy-acp MCP)",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fishing-dev-sm/pi-discrod-a2a.git"
+  },
+  "homepage": "https://github.com/fishing-dev-sm/pi-discrod-a2a#readme",
+  "bugs": {
+    "url": "https://github.com/fishing-dev-sm/pi-discrod-a2a/issues"
+  },
+  "files": [
+    "dist/src",
+    "README.md",
+    "LICENSE"
+  ],
+  "private": true,
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "discord",
+    "a2a",
+    "mcp"
+  ],
+  "pi": {
+    "extensions": [
+      "./dist/src/index.js"
+    ]
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test:e2e": "npm run build && node --test dist/test/e2e.test.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.25.1",
+    "https-proxy-agent": "^7.0.6",
+    "undici": "^7.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3"
+  }
+}

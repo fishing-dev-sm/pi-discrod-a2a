@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.pi/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sock
+*.lock
+*.log
+.env
+*-verification-report.json
+live-*.json
