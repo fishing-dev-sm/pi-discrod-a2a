@@ -52,9 +52,9 @@ export class HubClient {
 
     ensurePrivateDir(this.baseDir);
     const currentDir = dirname(fileURLToPath(import.meta.url));
-    const entryJs = join(currentDir, "hub-entry.js");
-    if (!existsSync(entryJs)) {
-      throw new Error(`Hub entry script not found: ${entryJs}`);
+    const entryJs = resolveHubEntryScript(currentDir);
+    if (!entryJs) {
+      throw new Error(`Hub entry script not found near: ${currentDir}`);
     }
 
     const logFd = openSync(hubLogPath(this.baseDir), "a", 0o600);
@@ -165,4 +165,13 @@ export class HubClient {
       });
     });
   }
+}
+
+export function resolveHubEntryScript(currentDir: string): string | undefined {
+  const candidates = [
+    join(currentDir, "hub-entry.js"),
+    join(currentDir, "..", "dist", "src", "hub-entry.js"),
+    join(currentDir, "hub-entry.ts"),
+  ];
+  return candidates.find((p) => existsSync(p));
 }

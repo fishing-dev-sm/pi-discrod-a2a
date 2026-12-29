@@ -3,13 +3,14 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { spawn } from "node:child_process";
 
 import { saveConfig } from "../src/config.js";
 import { splitDiscordMessage } from "../src/formatting.js";
+import { resolveHubEntryScript } from "../src/hub-client.js";
 import { DiscordHubServer } from "../src/hub-daemon.js";
 import type { DiscordChannelInfo, DiscordIncomingMessage, DiscordTransport, SendMessageParams, SendMessageResult } from "../src/hub-transport.js";
 import { createPiDiscordExtension, ACP_CONTEXT_INJECT_EVENT, EXTERNAL_RUNTIME_EVENT } from "../src/index.js";
@@ -292,6 +293,17 @@ test("pi-discord E2E + all failure modes", async () => {
   const cfgStat = statSync(join(baseDir, "config.json"));
   assert.equal(cfgStat.mode & 0o777, 0o600, "config.json must be mode 0600");
   recordPass("config_permissions_0600");
+
+  // Verify hot-reload entry uses TypeScript source (avoids Node native ESM cache freeze on /reload)
+  {
+    const pkg = JSON.parse(readFileSync(join(process.cwd(), "package.json"), "utf8")) as {
+      pi?: { extensions?: string[] };
+    };
+    assert.deepEqual(pkg.pi?.extensions, ["./src/index.ts"]);
+    const resolvedFromSrc = resolveHubEntryScript(join(process.cwd(), "src"));
+    assert.ok(resolvedFromSrc && resolvedFromSrc.endsWith("hub-entry.js"), "hub entry must resolve from src/ to dist/src/hub-entry.js");
+    recordPass("hot_reload_ts_entry_and_hub_script_resolution");
+  }
 
   // Failure mode 1: Worker role must stay completely disabled
   {
