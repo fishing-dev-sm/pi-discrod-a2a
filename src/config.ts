@@ -5,6 +5,11 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSyn
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+export type DiscordSessionMode = "passive" | "auto";
+export type DiscordMessageKind = "all" | "mention" | "human" | "bot" | "attachment";
+
+export const VALID_MESSAGE_KINDS: readonly DiscordMessageKind[] = ["all", "mention", "human", "bot", "attachment"];
+
 export interface DiscordConfig {
   botToken: string;
   guildIds?: string[];
@@ -15,12 +20,32 @@ export interface DiscordConfig {
   maxInjectMessages?: number;
   maxInjectBytes?: number;
   defaultLookbackMinutes?: number;
+  defaultMode?: DiscordSessionMode;
+  defaultAllowedKinds?: DiscordMessageKind[];
+  passiveMaxBotTurns?: number;
+  autoDebounceMs?: number;
 }
 
 export const DEFAULT_RETENTION_DAYS = 14;
 export const DEFAULT_MAX_INJECT_MESSAGES = 25;
 export const DEFAULT_MAX_INJECT_BYTES = 10_240;
 export const DEFAULT_LOOKBACK_MINUTES = 60;
+export const DEFAULT_SESSION_MODE: DiscordSessionMode = "passive";
+export const DEFAULT_ALLOWED_KINDS: readonly DiscordMessageKind[] = ["all"];
+export const DEFAULT_PASSIVE_MAX_BOT_TURNS = 10;
+export const DEFAULT_AUTO_DEBOUNCE_MS = 2500;
+
+export function normalizeSessionMode(input: unknown, fallback: DiscordSessionMode = DEFAULT_SESSION_MODE): DiscordSessionMode {
+  return input === "auto" || input === "passive" ? input : fallback;
+}
+
+export function normalizeMessageKinds(input: unknown): DiscordMessageKind[] {
+  if (!Array.isArray(input)) return [...DEFAULT_ALLOWED_KINDS];
+  const valid = new Set<string>(VALID_MESSAGE_KINDS);
+  const cleaned = [...new Set(input.filter((x): x is DiscordMessageKind => typeof x === "string" && valid.has(x.trim().toLowerCase())).map((x) => x.trim().toLowerCase() as DiscordMessageKind))];
+  if (cleaned.length === 0 || cleaned.includes("all")) return ["all"];
+  return cleaned;
+}
 
 export function resolveBaseDir(override?: string, env: NodeJS.ProcessEnv = process.env): string {
   if (override) return override;
@@ -67,6 +92,10 @@ export function loadConfig(baseDir: string): DiscordConfig | undefined {
     maxInjectMessages: positiveInt(parsed.maxInjectMessages, DEFAULT_MAX_INJECT_MESSAGES),
     maxInjectBytes: positiveInt(parsed.maxInjectBytes, DEFAULT_MAX_INJECT_BYTES),
     defaultLookbackMinutes: nonNegativeInt(parsed.defaultLookbackMinutes, DEFAULT_LOOKBACK_MINUTES),
+    defaultMode: normalizeSessionMode(parsed.defaultMode, DEFAULT_SESSION_MODE),
+    defaultAllowedKinds: normalizeMessageKinds(parsed.defaultAllowedKinds),
+    passiveMaxBotTurns: positiveInt(parsed.passiveMaxBotTurns, DEFAULT_PASSIVE_MAX_BOT_TURNS),
+    autoDebounceMs: positiveInt(parsed.autoDebounceMs, DEFAULT_AUTO_DEBOUNCE_MS),
   };
 }
 
@@ -83,6 +112,10 @@ export function saveConfig(baseDir: string, config: DiscordConfig): void {
     maxInjectMessages: positiveInt(config.maxInjectMessages, DEFAULT_MAX_INJECT_MESSAGES),
     maxInjectBytes: positiveInt(config.maxInjectBytes, DEFAULT_MAX_INJECT_BYTES),
     defaultLookbackMinutes: nonNegativeInt(config.defaultLookbackMinutes, DEFAULT_LOOKBACK_MINUTES),
+    ...(config.defaultMode ? { defaultMode: normalizeSessionMode(config.defaultMode) } : {}),
+    ...(config.defaultAllowedKinds?.length ? { defaultAllowedKinds: normalizeMessageKinds(config.defaultAllowedKinds) } : {}),
+    ...(config.passiveMaxBotTurns !== undefined ? { passiveMaxBotTurns: positiveInt(config.passiveMaxBotTurns, DEFAULT_PASSIVE_MAX_BOT_TURNS) } : {}),
+    ...(config.autoDebounceMs !== undefined ? { autoDebounceMs: positiveInt(config.autoDebounceMs, DEFAULT_AUTO_DEBOUNCE_MS) } : {}),
   };
   writeFileSync(file, `${JSON.stringify(sanitized, null, 2)}\n`, { mode: 0o600, encoding: "utf8" });
   if (process.getuid) {

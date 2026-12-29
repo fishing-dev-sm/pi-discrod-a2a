@@ -4,6 +4,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { DiscordSessionMode } from "./config.js";
 
 export type SlimFooterTheme = "badges" | "mixed";
 
@@ -145,6 +146,8 @@ function ansiStyle(text: string, fgHex: string, bgHex?: string): string {
 export interface DiscordStatusBadgeOptions {
   channelNames: string[];
   unreadCount: number;
+  mode?: DiscordSessionMode;
+  botCircuitOpen?: boolean;
   theme?: SlimFooterTheme;
   saturation?: SlimFooterSaturation;
   noColor?: boolean;
@@ -155,6 +158,7 @@ export interface DiscordStatusBadgeOptions {
  * Render the pi-discord footer status following the pi-slim-footer visual standard:
  * - TrueColor ANSI passthrough (recognized by pi-slim-footer's `hasOwnAnsi` without gray shell)
  * - HSL-muted Discord Blurple badge + WCAG contrast foreground
+ * - Optional amber `AUTO` sub-badge when running in unattended auto mode
  * - Honors both `badges` (all-badge) and `mixed` (colored status badge + dim data) themes
  * - Tiered emotion color for unread count (1-4 amber, 5-14 orange, >=15 red)
  */
@@ -169,11 +173,15 @@ export function formatDiscordStatusBadge(options: DiscordStatusBadgeOptions): st
   const extraCount = cleanNames.length > 2 ? cleanNames.length - 2 : 0;
   const extraTag = extraCount > 0 ? `+${extraCount}` : "";
   const unread = Math.max(0, Math.floor(options.unreadCount));
+  const isAuto = options.mode === "auto";
+  const circuitOpen = Boolean(options.botCircuitOpen);
 
   const noColor = options.noColor ?? Boolean(process.env.NO_COLOR);
   if (noColor) {
     const parts = ["DISCORD"];
+    if (isAuto) parts.push("AUTO");
     if (visibleChannels) parts.push(`${visibleChannels}${extraTag}`);
+    if (circuitOpen) parts.push("⊘");
     if (unread > 0) parts.push(`● ${unread}`);
     return parts.join(" ");
   }
@@ -188,21 +196,29 @@ export function formatDiscordStatusBadge(options: DiscordStatusBadgeOptions): st
   const badge = (hex: string) => mute(hex, sat.badgeSat, sat.badgeLum);
   const fore = (hex: string) => mute(hex, sat.foreSat, 1.0);
 
-  // Discord Blurple (#5865f2) desaturated with the exact slim-footer curve.
+  // Discord Blurple (#5865f2) + slim-footer amber (#eab308) for AUTO, desaturated with the exact slim-footer curve.
   const discordBg = badge("#5865f2");
+  const autoBg = badge("#eab308");
   const slateBg = mute("#334155", 0.5, 1.1);
   const dimFg = mute("#64748b", 0.7, 1.0);
+  const redBg = badge("#ef4444");
+  const redFg = fore("#ef4444");
 
   const unreadBaseHex = unread >= 15 ? "#ef4444" : unread >= 5 ? "#f97316" : "#eab308";
   const unreadBg = badge(unreadBaseHex);
   const unreadFg = fore(unreadBaseHex);
 
-  const headBadge = ansiStyle(" DISCORD ", contrastFg(discordBg), discordBg);
+  const headBadge =
+    ansiStyle(" DISCORD ", contrastFg(discordBg), discordBg) +
+    (isAuto ? ansiStyle(" AUTO ", contrastFg(autoBg), autoBg) : "");
 
   if (theme === "badges") {
     let out = headBadge;
     if (visibleChannels) {
       out += ansiStyle(` ${visibleChannels}${extraTag} `, "#e2e8f0", slateBg);
+    }
+    if (circuitOpen) {
+      out += ansiStyle(" ⊘ ", contrastFg(redBg), redBg);
     }
     if (unread > 0) {
       out += ansiStyle(` ● ${unread} `, contrastFg(unreadBg), unreadBg);
@@ -215,6 +231,9 @@ export function formatDiscordStatusBadge(options: DiscordStatusBadgeOptions): st
   if (visibleChannels) {
     out += ` ${ansiStyle(visibleChannels, "#cbd5e1")}`;
     if (extraTag) out += ansiStyle(extraTag, dimFg);
+  }
+  if (circuitOpen) {
+    out += ` ${ansiStyle("⊘", redFg)}`;
   }
   if (unread > 0) {
     out += ` ${ansiStyle(`● ${unread}`, unreadFg)}`;

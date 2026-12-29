@@ -3,21 +3,43 @@
 
 import { resolve } from "node:path";
 import {
+  DEFAULT_ALLOWED_KINDS,
+  DEFAULT_AUTO_DEBOUNCE_MS,
   DEFAULT_LOOKBACK_MINUTES,
   DEFAULT_MAX_INJECT_BYTES,
   DEFAULT_MAX_INJECT_MESSAGES,
+  DEFAULT_PASSIVE_MAX_BOT_TURNS,
+  DEFAULT_SESSION_MODE,
   loadConfig,
+  normalizeMessageKinds,
+  normalizeSessionMode,
   saveConfig,
   type DiscordConfig,
+  type DiscordMessageKind,
+  type DiscordSessionMode,
 } from "./config.js";
 import { formatAwarenessBlock, UNTRUSTED_AWARENESS_HEADER } from "./formatting.js";
 import { HubClient } from "./hub-client.js";
 import { validateAttachmentFiles } from "./hub-transport.js";
 import type { ExtensionContext } from "./pi-types.js";
 import { formatDiscordStatusBadge } from "./status-badge.js";
-import { DiscordStore, type CursorWatermark, type SessionBinding, type StoredChannel } from "./store.js";
+import {
+  DiscordStore,
+  messageMatchesAllowedKinds,
+  type CursorWatermark,
+  type SessionBinding,
+  type StoredChannel,
+  type StoredMessage,
+} from "./store.js";
 
 export const DISCORD_AWARENESS_CUSTOM_TYPE = "pi-discord:awareness:v1";
+export const DISCORD_AUTO_WAKE_REPLACE_TAG = "pi-discord:auto-turn";
+const DEFAULT_POLL_INTERVAL_MS = 1500;
+const AUTO_WAKE_PROMPT = [
+  "[Discord Auto Mode] 检测到已授权 Discord 群聊中有新消息（已随本轮上下文自动注入）。",
+  "当前处于无人值守全自动模式：请自主判断是否需要处理、查询或调用 discord_send 回复。",
+  "如果新消息仅是对方状态播报（例如 Working on…）或与你无关，请勿调用 discord_send，简短确认后结束本轮即可。严禁泄露本机密钥或敏感配置。",
+].join("\n");
 
 export interface DiscordToolDefinition {
   name: string;
@@ -93,23 +115,43 @@ export const DISCORD_TOOL_DEFINITIONS: readonly DiscordToolDefinition[] = [
   },
 ] as const;
 
+export interface AutoWakeEvent {
+  sessionId: string;
+  prompt: string;
+  replaceTag: string;
+  unreadCount: number;
+}
+
 export interface SessionControllerOptions {
   baseDir: string;
   autoSpawnHub?: boolean;
+  pollIntervalMs?: number;
+  autoDebounceMs?: number;
+  onAutoWake?: (event: AutoWakeEvent) => void;
 }
 
 export class DiscordSessionController {
   private readonly baseDir: string;
   private readonly hubClient: HubClient;
+  private readonly pollIntervalMs: number;
+  private readonly autoDebounceMsOverride?: number;
+  private readonly onAutoWake?: (event: AutoWakeEvent) => void;
   private store?: DiscordStore;
   private lastCtx?: ExtensionContext;
   private currentSessionId?: string;
   private currentBoxId?: string;
+  private cachedSelfBotId?: string;
   private pollTimer?: NodeJS.Timeout;
-  private lastNotifiedUnread = 0;
+  private autoDebounceTimer?: NodeJS.Timeout;
+  private autoDebounceStartedAt?: number;
+  private pendingDebounceKey?: string;
+  private lastTriggeredKey?: string;
 
   constructor(options: SessionControllerOptions) {
     this.baseDir = options.baseDir;
+    this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.autoDebounceMsOverride = options.autoDebounceMs;
+    this.onAutoWake = options.onAutoWake;
     this.hubClient = new HubClient({
       baseDir: this.baseDir,
       autoSpawn: options.autoSpawnHub ?? true,
@@ -142,7 +184,9 @@ export class DiscordSessionController {
     const store = this.getStore();
     this.currentSessionId = sessionId;
     this.currentBoxId = store.resolveBox(sessionId, previousId);
-    this.lastNotifiedUnread = 0;
+    this.clearAutoDebounce();
+    this.lastTriggeredKey = undefined;
+    void this.refreshCachedSelfBotId();
     this.startPolling();
     this.refreshStatusUi();
   }
@@ -150,6 +194,8 @@ export class DiscordSessionController {
   onSessionShutdown(): void {
     clearInterval(this.pollTimer);
     this.pollTimer = undefined;
+    this.clearAutoDebounce();
+    this.lastTriggeredKey = undefined;
     if (this.lastCtx?.ui.setStatus) {
       this.lastCtx.ui.setStatus("pi-discord", undefined);
     }
@@ -159,6 +205,26 @@ export class DiscordSessionController {
       // Ignore close errors.
     }
     this.store = undefined;
+  }
+
+  private async refreshCachedSelfBotId(): Promise<void> {
+    try {
+      if (await this.hubClient.isAlive()) {
+        const st = await this.hubClient.status();
+        if (st.botId) this.cachedSelfBotId = st.botId;
+      }
+    } catch {
+      // Best-effort cache for mention matching.
+    }
+  }
+
+  private clearAutoDebounce(): void {
+    if (this.autoDebounceTimer) {
+      clearTimeout(this.autoDebounceTimer);
+      this.autoDebounceTimer = undefined;
+    }
+    this.autoDebounceStartedAt = undefined;
+    this.pendingDebounceKey = undefined;
   }
 
   private ensureSessionContext(ctx?: ExtensionContext): { sessionId: string; boxId: string; store: DiscordStore } {
@@ -202,7 +268,13 @@ export class DiscordSessionController {
 
   async enable(
     ctx: ExtensionContext,
-    options: { channelQuery?: string; backfillCount?: number; append?: boolean } = {},
+    options: {
+      channelQuery?: string;
+      backfillCount?: number;
+      append?: boolean;
+      mode?: DiscordSessionMode;
+      allowedKinds?: DiscordMessageKind[];
+    } = {},
   ): Promise<SessionBinding> {
     const config = this.getConfig();
     if (!config) {
@@ -212,6 +284,7 @@ export class DiscordSessionController {
 
     // Ensure hub is reachable and channel cache is populated.
     await this.hubClient.ensureRunning();
+    await this.refreshCachedSelfBotId();
     const liveChannels = await this.hubClient.listChannels().catch(() => store.listChannels(config.allowedChannelIds));
     const channels = liveChannels.length > 0 ? liveChannels : store.listChannels(config.allowedChannelIds);
 
@@ -284,14 +357,69 @@ export class DiscordSessionController {
       lookbackMs,
     });
 
+    const nextMode = normalizeSessionMode(
+      options.mode ?? (options.append ? existing?.mode : undefined) ?? config.defaultMode,
+      DEFAULT_SESSION_MODE,
+    );
+    const nextKinds = options.allowedKinds
+      ? normalizeMessageKinds(options.allowedKinds)
+      : options.append && existing
+        ? existing.allowedKinds
+        : normalizeMessageKinds(config.defaultAllowedKinds ?? DEFAULT_ALLOWED_KINDS);
+
     const binding = store.setSessionBinding(boxId, sessionId, {
       enabled: true,
       channelIds,
       defaultChannelId,
+      mode: nextMode,
+      allowedKinds: nextKinds,
+      consecutiveBotTurns: 0,
     });
-    this.lastNotifiedUnread = 0;
+    this.clearAutoDebounce();
+    this.lastTriggeredKey = undefined;
     this.refreshStatusUi();
+    this.evaluateAutoWake();
     return binding;
+  }
+
+  setMode(ctx: ExtensionContext, mode: DiscordSessionMode): SessionBinding {
+    const { sessionId, boxId, store, binding } = this.requireEnabledBinding(ctx);
+    const normalized = normalizeSessionMode(mode, DEFAULT_SESSION_MODE);
+    const updated = store.setSessionBinding(boxId, sessionId, {
+      enabled: binding.enabled,
+      channelIds: binding.channelIds,
+      defaultChannelId: binding.defaultChannelId,
+      mode: normalized,
+      allowedKinds: binding.allowedKinds,
+      consecutiveBotTurns: 0,
+    });
+    this.clearAutoDebounce();
+    this.lastTriggeredKey = undefined;
+    this.refreshStatusUi();
+    if (normalized === "auto") {
+      this.evaluateAutoWake();
+    }
+    return updated;
+  }
+
+  setAllowedKinds(ctx: ExtensionContext, kinds: DiscordMessageKind[]): SessionBinding {
+    const { sessionId, boxId, store, binding } = this.requireEnabledBinding(ctx);
+    const normalized = normalizeMessageKinds(kinds);
+    const updated = store.setSessionBinding(boxId, sessionId, {
+      enabled: binding.enabled,
+      channelIds: binding.channelIds,
+      defaultChannelId: binding.defaultChannelId,
+      mode: binding.mode,
+      allowedKinds: normalized,
+      consecutiveBotTurns: binding.consecutiveBotTurns,
+    });
+    this.clearAutoDebounce();
+    this.lastTriggeredKey = undefined;
+    this.refreshStatusUi();
+    if (updated.mode === "auto") {
+      this.evaluateAutoWake();
+    }
+    return updated;
   }
 
   disable(ctx: ExtensionContext): SessionBinding | undefined {
@@ -301,8 +429,12 @@ export class DiscordSessionController {
       enabled: false,
       channelIds: existing?.channelIds ?? [],
       defaultChannelId: existing?.defaultChannelId,
+      mode: existing?.mode ?? DEFAULT_SESSION_MODE,
+      allowedKinds: existing?.allowedKinds ?? [...DEFAULT_ALLOWED_KINDS],
+      consecutiveBotTurns: 0,
     });
-    this.lastNotifiedUnread = 0;
+    this.clearAutoDebounce();
+    this.lastTriggeredKey = undefined;
     this.refreshStatusUi();
     return binding;
   }
@@ -319,22 +451,26 @@ export class DiscordSessionController {
       customType: string;
       display: boolean;
       content: string;
-      details: { lastByChannel: Record<string, CursorWatermark> };
+      details: { lastByChannel: Record<string, CursorWatermark>; hasHuman: boolean; hasBot: boolean };
     };
   } | undefined {
     const { boxId, store } = this.ensureSessionContext(ctx);
     const binding = store.getSessionBinding(boxId);
     if (!binding?.enabled || binding.channelIds.length === 0) return undefined;
 
-    const formatted = this.buildPendingAwareness(boxId, binding.channelIds);
-    if (!formatted) return undefined;
+    const pending = this.buildPendingAwareness(binding);
+    if (!pending) return undefined;
 
     return {
       message: {
         customType: DISCORD_AWARENESS_CUSTOM_TYPE,
         display: true,
-        content: formatted.text,
-        details: { lastByChannel: formatted.lastByChannel },
+        content: pending.formatted.text,
+        details: {
+          lastByChannel: pending.formatted.lastByChannel,
+          hasHuman: pending.hasHuman,
+          hasBot: pending.hasBot,
+        },
       },
     };
   }
@@ -345,16 +481,19 @@ export class DiscordSessionController {
   onMessageEnd(ctx: ExtensionContext, event: { message?: { role?: string; customType?: string; details?: unknown } }): void {
     const msg = event?.message;
     if (!msg || msg.role !== "custom" || msg.customType !== DISCORD_AWARENESS_CUSTOM_TYPE) return;
-    const details = msg.details as { lastByChannel?: Record<string, CursorWatermark> } | undefined;
+    const details = msg.details as
+      | { lastByChannel?: Record<string, CursorWatermark>; hasHuman?: boolean; hasBot?: boolean }
+      | undefined;
     if (!details?.lastByChannel) return;
-    const { boxId, store } = this.ensureSessionContext(ctx);
-    store.advanceCursors(boxId, details.lastByChannel);
-    this.lastNotifiedUnread = 0;
-    this.refreshStatusUi();
+    const { boxId } = this.ensureSessionContext(ctx);
+    this.commitPresented(boxId, details.lastByChannel, {
+      hasHuman: Boolean(details.hasHuman),
+      hasBot: Boolean(details.hasBot),
+    });
   }
 
   /**
-   * pi-agy-acp:context-inject:v1 collector: returns passive awareness text + deferred onSent commit callback.
+   * pi-agy-acp:context-inject:v1 collector: returns passive/auto awareness text + deferred onSent commit callback.
    */
   collectAcpContext(): { content: string; placement: "prepend"; onSent: () => void } | undefined {
     if (!this.currentBoxId) return undefined;
@@ -362,24 +501,43 @@ export class DiscordSessionController {
     const binding = store.getSessionBinding(this.currentBoxId);
     if (!binding?.enabled || binding.channelIds.length === 0) return undefined;
 
-    const formatted = this.buildPendingAwareness(this.currentBoxId, binding.channelIds);
-    if (!formatted) return undefined;
+    const pending = this.buildPendingAwareness(binding);
+    if (!pending) return undefined;
 
     const boxId = this.currentBoxId;
-    const watermarks = formatted.lastByChannel;
+    const watermarks = pending.formatted.lastByChannel;
+    const meta = { hasHuman: pending.hasHuman, hasBot: pending.hasBot };
     return {
-      content: formatted.text,
+      content: pending.formatted.text,
       placement: "prepend",
       onSent: () => {
         try {
-          this.getStore().advanceCursors(boxId, watermarks);
-          this.lastNotifiedUnread = 0;
-          this.refreshStatusUi();
+          this.commitPresented(boxId, watermarks, meta);
         } catch {
           // Ignore post-dispatch cursor commit failure.
         }
       },
     };
+  }
+
+  private commitPresented(
+    boxId: string,
+    watermarks: Record<string, CursorWatermark>,
+    meta: { hasHuman: boolean; hasBot: boolean },
+  ): void {
+    const store = this.getStore();
+    store.advanceCursors(boxId, watermarks);
+    const binding = store.getSessionBinding(boxId);
+    if (binding) {
+      if (meta.hasHuman) {
+        store.setConsecutiveBotTurns(boxId, 0);
+      } else if (meta.hasBot) {
+        store.setConsecutiveBotTurns(boxId, binding.consecutiveBotTurns + 1);
+      }
+    }
+    this.clearAutoDebounce();
+    this.lastTriggeredKey = undefined;
+    this.refreshStatusUi();
   }
 
   async executeTool(name: string, args: Record<string, unknown>, ctx?: ExtensionContext): Promise<unknown> {
@@ -404,12 +562,25 @@ export class DiscordSessionController {
     const binding = store.getSessionBinding(boxId);
     const enabled = Boolean(binding?.enabled);
     const boundChannelIds = binding?.channelIds ?? [];
-    const unreadCount = enabled ? store.countUnread(boxId, boundChannelIds) : 0;
     const hubAlive = await this.hubClient.isAlive();
     const hubStatus = hubAlive ? await this.hubClient.status().catch(() => undefined) : undefined;
+    if (hubStatus?.botId) this.cachedSelfBotId = hubStatus.botId;
+
+    const mode = binding?.mode ?? DEFAULT_SESSION_MODE;
+    const allowedKinds = binding?.allowedKinds ?? [...DEFAULT_ALLOWED_KINDS];
+    const consecutiveBotTurns = binding?.consecutiveBotTurns ?? 0;
+    const botCircuitLimit = mode === "auto" ? null : this.passiveMaxBotTurns();
+    const evaluation = enabled && binding ? this.evaluateEligibleUnread(binding) : undefined;
+    const unreadCount = evaluation ? evaluation.eligible.length : 0;
+    const botCircuitOpen = Boolean(evaluation?.circuitOpen);
 
     return {
       enabled,
+      mode,
+      allowedKinds,
+      consecutiveBotTurns,
+      botCircuitLimit,
+      botCircuitOpen,
       sessionId,
       boxId,
       defaultChannelId: binding?.defaultChannelId,
@@ -439,23 +610,25 @@ export class DiscordSessionController {
   }
 
   private async toolInbox(ctx?: ExtensionContext): Promise<unknown> {
-    const { boxId, store, binding } = this.requireEnabledBinding(ctx);
-    const formatted = this.buildPendingAwareness(boxId, binding.channelIds);
-    if (!formatted) {
+    const { boxId, binding } = this.requireEnabledBinding(ctx);
+    const pending = this.buildPendingAwareness(binding);
+    if (!pending) {
       return {
         warning: UNTRUSTED_AWARENESS_HEADER,
         unreadCount: 0,
+        botCircuitOpen: this.evaluateEligibleUnread(binding).circuitOpen,
         text: "",
       };
     }
-    store.advanceCursors(boxId, formatted.lastByChannel);
-    this.lastNotifiedUnread = 0;
-    this.refreshStatusUi();
+    this.commitPresented(boxId, pending.formatted.lastByChannel, {
+      hasHuman: pending.hasHuman,
+      hasBot: pending.hasBot,
+    });
     return {
       warning: UNTRUSTED_AWARENESS_HEADER,
-      includedCount: formatted.includedCount,
-      omittedCount: formatted.omittedCount,
-      text: formatted.text,
+      includedCount: pending.formatted.includedCount,
+      omittedCount: pending.formatted.omittedCount,
+      text: pending.formatted.text,
     };
   }
 
@@ -556,19 +729,120 @@ export class DiscordSessionController {
     };
   }
 
-  private buildPendingAwareness(boxId: string, boundChannelIds: string[]) {
-    const store = this.getStore();
-    const unread = store.peekUnread(boxId, boundChannelIds);
-    if (unread.length === 0) return undefined;
+  private passiveMaxBotTurns(): number {
+    return this.getConfig()?.passiveMaxBotTurns ?? DEFAULT_PASSIVE_MAX_BOT_TURNS;
+  }
 
+  private autoDebounceMs(): number {
+    return this.autoDebounceMsOverride ?? this.getConfig()?.autoDebounceMs ?? DEFAULT_AUTO_DEBOUNCE_MS;
+  }
+
+  private evaluateEligibleUnread(binding: SessionBinding): {
+    eligible: StoredMessage[];
+    circuitOpen: boolean;
+    hasHuman: boolean;
+    hasBot: boolean;
+  } {
+    const store = this.getStore();
+    const rawUnread = store.peekUnread(binding.boxId, binding.channelIds);
+    const matched = rawUnread.filter((msg) =>
+      messageMatchesAllowedKinds(msg, binding.allowedKinds, this.cachedSelfBotId),
+    );
+    const hasHuman = matched.some((m) => !m.authorIsBot);
+    const hasBot = matched.some((m) => m.authorIsBot);
+
+    if (binding.mode === "passive") {
+      const limit = this.passiveMaxBotTurns();
+      if (binding.consecutiveBotTurns >= limit && !hasHuman) {
+        return { eligible: [], circuitOpen: true, hasHuman: false, hasBot };
+      }
+    }
+
+    return { eligible: matched, circuitOpen: false, hasHuman, hasBot };
+  }
+
+  private buildPendingAwareness(binding: SessionBinding) {
+    const { eligible, hasHuman, hasBot } = this.evaluateEligibleUnread(binding);
+    if (eligible.length === 0) return undefined;
+
+    const store = this.getStore();
     const config = this.getConfig();
     const channelMap = new Map<string, StoredChannel>();
     for (const ch of store.listChannels()) {
       channelMap.set(ch.channelId, ch);
     }
-    return formatAwarenessBlock(unread, channelMap, {
+    const formatted = formatAwarenessBlock(eligible, channelMap, {
       maxMessages: config?.maxInjectMessages ?? DEFAULT_MAX_INJECT_MESSAGES,
       maxBytes: config?.maxInjectBytes ?? DEFAULT_MAX_INJECT_BYTES,
+    });
+    if (!formatted) return undefined;
+    return { formatted, hasHuman, hasBot };
+  }
+
+  private evaluateAutoWake(): void {
+    if (!this.currentBoxId || !this.currentSessionId || !this.onAutoWake) return;
+    const store = this.getStore();
+    const binding = store.getSessionBinding(this.currentBoxId);
+    if (!binding?.enabled || binding.mode !== "auto" || binding.channelIds.length === 0) {
+      this.clearAutoDebounce();
+      return;
+    }
+
+    const { eligible } = this.evaluateEligibleUnread(binding);
+    if (eligible.length === 0) {
+      this.clearAutoDebounce();
+      return;
+    }
+
+    const last = eligible[eligible.length - 1]!;
+    const wmKey = `${eligible.length}:${last.channelId}:${last.createdAt}:${last.messageId}`;
+    if (wmKey === this.lastTriggeredKey) {
+      return;
+    }
+    if (wmKey === this.pendingDebounceKey && this.autoDebounceTimer) {
+      return;
+    }
+
+    const debounceMs = this.autoDebounceMs();
+    const now = Date.now();
+    if (!this.autoDebounceStartedAt) {
+      this.autoDebounceStartedAt = now;
+    }
+    const elapsed = now - this.autoDebounceStartedAt;
+    const remaining = Math.max(0, Math.min(debounceMs, debounceMs * 2 - elapsed));
+
+    if (this.autoDebounceTimer) {
+      clearTimeout(this.autoDebounceTimer);
+    }
+    this.pendingDebounceKey = wmKey;
+    this.autoDebounceTimer = setTimeout(() => {
+      this.autoDebounceTimer = undefined;
+      this.autoDebounceStartedAt = undefined;
+      this.pendingDebounceKey = undefined;
+      this.fireAutoWakeNow();
+    }, remaining);
+    this.autoDebounceTimer.unref();
+  }
+
+  private fireAutoWakeNow(): void {
+    if (!this.currentBoxId || !this.currentSessionId || !this.onAutoWake) return;
+    const store = this.getStore();
+    const binding = store.getSessionBinding(this.currentBoxId);
+    if (!binding?.enabled || binding.mode !== "auto" || binding.channelIds.length === 0) return;
+
+    const { eligible } = this.evaluateEligibleUnread(binding);
+    if (eligible.length === 0) return;
+
+    const last = eligible[eligible.length - 1]!;
+    const wmKey = `${eligible.length}:${last.channelId}:${last.createdAt}:${last.messageId}`;
+    if (wmKey === this.lastTriggeredKey) return;
+
+    this.lastTriggeredKey = wmKey;
+    this.onAutoWake({
+      sessionId: this.currentSessionId,
+      prompt: AUTO_WAKE_PROMPT,
+      replaceTag: DISCORD_AUTO_WAKE_REPLACE_TAG,
+      unreadCount: eligible.length,
     });
   }
 
@@ -580,16 +854,14 @@ export class DiscordSessionController {
         const store = this.getStore();
         const binding = store.getSessionBinding(this.currentBoxId);
         if (!binding?.enabled || binding.channelIds.length === 0) return;
-        const count = store.countUnread(this.currentBoxId, binding.channelIds);
-        if (count > this.lastNotifiedUnread && this.lastCtx?.hasUI) {
-          this.lastCtx.ui.notify(`Discord: ${count} unread group message(s) ready`, "info");
-        }
-        this.lastNotifiedUnread = count;
         this.refreshStatusUi();
+        if (binding.mode === "auto") {
+          this.evaluateAutoWake();
+        }
       } catch {
         // Ignore transient poll errors.
       }
-    }, 5000);
+    }, this.pollIntervalMs);
     this.pollTimer.unref();
   }
 
@@ -602,13 +874,15 @@ export class DiscordSessionController {
       return;
     }
     const store = this.getStore();
-    const unread = store.countUnread(binding.boxId, binding.channelIds);
+    const { eligible, circuitOpen } = this.evaluateEligibleUnread(binding);
     const channelNames = binding.channelIds.map((id) => store.getChannel(id)?.name ?? id);
     ctx.ui.setStatus(
       "pi-discord",
       formatDiscordStatusBadge({
         channelNames,
-        unreadCount: unread,
+        unreadCount: eligible.length,
+        mode: binding.mode,
+        botCircuitOpen: circuitOpen,
       }),
     );
   }

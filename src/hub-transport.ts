@@ -35,6 +35,8 @@ export interface DiscordIncomingMessage {
   content: string;
   replyToId?: string;
   attachments: StoredAttachment[];
+  mentionsSelf?: boolean;
+  replyToSelf?: boolean;
   createdAt: number;
 }
 
@@ -138,7 +140,7 @@ export class DiscordJsTransport implements DiscordTransport {
       if (!message.guildId) return;
       if (this.options.guildIds?.length && !this.options.guildIds.includes(message.guildId)) return;
 
-      const converted = convertMessage(message);
+      const converted = convertMessage(message, this.selfBotId);
       if (
         !this.emptyContentWarned &&
         converted.authorId !== this.selfBotId &&
@@ -273,7 +275,7 @@ export class DiscordJsTransport implements DiscordTransport {
       limit: Math.max(1, Math.min(50, limit)),
       ...(beforeId ? { before: beforeId } : {}),
     });
-    return [...fetched.values()].map(convertMessage).sort((a, b) => a.createdAt - b.createdAt);
+    return [...fetched.values()].map((m) => convertMessage(m, this.selfBotId)).sort((a, b) => a.createdAt - b.createdAt);
   }
 
   async sendMessage(params: SendMessageParams): Promise<SendMessageResult> {
@@ -386,7 +388,7 @@ function convertGuildChannel(ch: GuildBasedChannel): DiscordChannelInfo | undefi
   return undefined;
 }
 
-function convertMessage(message: Message): DiscordIncomingMessage {
+function convertMessage(message: Message, selfBotId?: string): DiscordIncomingMessage {
   const authorName =
     message.member?.displayName || message.author.globalName || message.author.username || message.author.id;
   const attachments: StoredAttachment[] = [...message.attachments.values()].map((a) => ({
@@ -394,6 +396,13 @@ function convertMessage(message: Message): DiscordIncomingMessage {
     url: a.url,
     contentType: a.contentType ?? undefined,
   }));
+  const content = message.content ?? "";
+  const mentionsSelf = Boolean(
+    selfBotId &&
+      (message.mentions?.users?.has(selfBotId) ||
+        content.includes(`<@${selfBotId}>`) ||
+        content.includes(`<@!${selfBotId}>`)),
+  );
   return {
     messageId: message.id,
     channelId: message.channelId,
@@ -401,9 +410,10 @@ function convertMessage(message: Message): DiscordIncomingMessage {
     authorId: message.author.id,
     authorName,
     authorIsBot: Boolean(message.author.bot),
-    content: message.content ?? "",
+    content,
     replyToId: message.reference?.messageId ?? undefined,
     attachments,
+    mentionsSelf,
     createdAt: message.createdTimestamp || Date.now(),
   };
 }

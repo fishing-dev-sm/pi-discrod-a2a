@@ -72,7 +72,12 @@ export class DiscordHubServer {
         if (selfId && msg.authorId === selfId) return;
         const ch = this.store.getChannel(msg.channelId);
         if (!this.isAllowedChannel(msg.channelId, ch?.parentId)) return;
-        this.store.insertMessage(msg);
+        const mentionsSelf = Boolean(
+          msg.mentionsSelf ||
+            (selfId && (msg.content.includes(`<@${selfId}>`) || msg.content.includes(`<@!${selfId}>`))),
+        );
+        const replyToSelf = Boolean(msg.replyToSelf || (msg.replyToId && this.store.isSelfSentMessage(msg.replyToId)));
+        this.store.insertMessage({ ...msg, mentionsSelf, replyToSelf });
       },
       onWarn: (warning) => {
         this.warnings.push(warning);
@@ -231,7 +236,12 @@ export class DiscordHubServer {
         let inserted = 0;
         for (const msg of msgs) {
           if (selfId && msg.authorId === selfId) continue;
-          if (this.store.insertMessage(msg)) inserted += 1;
+          const mentionsSelf = Boolean(
+            msg.mentionsSelf ||
+              (selfId && (msg.content.includes(`<@${selfId}>`) || msg.content.includes(`<@!${selfId}>`))),
+          );
+          const replyToSelf = Boolean(msg.replyToSelf || (msg.replyToId && this.store.isSelfSentMessage(msg.replyToId)));
+          if (this.store.insertMessage({ ...msg, mentionsSelf, replyToSelf })) inserted += 1;
         }
         return { fetched: msgs.length, inserted };
       }
@@ -259,15 +269,20 @@ export class DiscordHubServer {
         if (files.length > 0) {
           validateAttachmentFiles(files);
         }
-        return this.enqueueSend(channelId, () =>
-          this.transport.sendMessage({
+        return this.enqueueSend(channelId, async () => {
+          const result = await this.transport.sendMessage({
             channelId,
             content,
             ...(files.length > 0 ? { files } : {}),
             replyToMessageId,
             threadName,
-          }),
-        );
+          });
+          const targetCh = result.threadId ?? channelId;
+          for (const id of result.messageIds) {
+            this.store.recordSelfSentMessage(id, targetCh);
+          }
+          return result;
+        });
       }
       case "shutdown": {
         setTimeout(() => {

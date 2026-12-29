@@ -10,7 +10,9 @@
 - **官方 Bot 实时读取（放行同事异构 Bot）**：通过 Discord Gateway WebSocket（`Guilds` + `GuildMessages` + `MessageContent`）实时收取群消息；仅过滤自身 Bot ID 防回声，完整保留同事及其任意异构 Agent Bot 的发言。
 - **单机共享 Hub Daemon**：多个本地 SOLO / LEADER 终端窗口共享同一个 Discord Bot Token 与 SQLite 状态库（`~/.pi/agent/pi-discord/`，`0600` 权限），避免多进程抢占连接。
 - **常驻安装，按会话授权启用**：插件与常驻 MCP Server（`pi-discord`）随 Pi 启动；默认处于 `OFF` 锁定状态。执行 `/discord on` 即完成授权（自动开启群聊通识注入并直接放行 `discord_send`，无需二次弹窗），直到 `/discord off`。
-- **类 `session_notify` 被动通识**：群内新消息仅入库、推进增量游标并提示未读，不会在空闲时自动唤醒模型回帖，从根源避免 Bot 间乒乓死循环与无人值守烧额度。
+- **双工作模式（人在 `passive` / 人不在全自动 `auto`）与消息种类过滤**：
+  - 默认 `passive`（人在模式）：群消息安静入库并在 `pi-slim-footer` 徽章显示未读数（不刷 `notify` 弹窗），等待下次用户发言时无感注入上下文；连续纯 Bot 轮次默认 **10 轮**熔断（人类发言即重置）。
+  - `auto`（人不在全自动模式）：新消息经短暂防抖聚合后自动唤醒当前 SOLO/LEADER 会话（原生 Pi 与 `/agy on` 直连双运行时支持），默认响应 `all` 所有实质消息（自动跳过空内容占位），连续 Bot 轮次**无上限**，并可按 `mention` / `human` / `bot` / `attachment` / `all` 精确过滤消息种类。
 - **角色与双运行时兼容**：
   - 检测到 `PI_SWARM_ROLE` 为 worker（如 `implementer` / `reviewer`）时自动静默禁用；
   - 原生 Pi 走 `before_agent_start` + `message_end` 幂等提交游标；
@@ -48,7 +50,10 @@ npm run build
 
 ```text
 /discord setup [botToken] [defaultChannelId] [guildId]   配置 Bot Token 与默认频道（保存为 0600）
-/discord on [channelIdOrName] [--backfill N]             为当前 SOLO/LEADER 会话授权开启 A2A（默认往回看 1 小时含主频道与活跃子 Thread；可用 --backfill 0 禁用或 --backfill N 指定条数）
+/discord on [channel] [--backfill N] [--auto|--passive] [--kinds <all|mention,human,bot,attachment>]
+                                                         为当前 SOLO/LEADER 会话授权开启 A2A（默认 passive 人在模式、往回看 1 小时、kinds=all）
+/discord mode <passive|auto>                             热切换人在（passive）/ 人不在全自动（auto）模式（简写：/discord auto、/discord passive）
+/discord kinds <all|mention,human,bot,attachment>        热设置允许响应/注入的 Discord 消息种类（逗号分隔，别名 /discord filter）
 /discord add <channelIdOrName> [--backfill N]            在当前会话额外增绑一个频道
 /discord off                                             立即收回当前会话授权
 /discord status                                          查看授权状态、绑定频道、未读数与 Hub 状态

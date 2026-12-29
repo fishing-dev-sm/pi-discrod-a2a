@@ -12,7 +12,7 @@ import { saveConfig } from "../src/config.js";
 import { splitDiscordMessage } from "../src/formatting.js";
 import { DiscordHubServer } from "../src/hub-daemon.js";
 import type { DiscordChannelInfo, DiscordIncomingMessage, DiscordTransport, SendMessageParams, SendMessageResult } from "../src/hub-transport.js";
-import { createPiDiscordExtension, ACP_CONTEXT_INJECT_EVENT } from "../src/index.js";
+import { createPiDiscordExtension, ACP_CONTEXT_INJECT_EVENT, EXTERNAL_RUNTIME_EVENT } from "../src/index.js";
 import type { ExtensionAPI, ExtensionContext, RegisteredMcpServer, RegisteredTool } from "../src/pi-types.js";
 import { formatDiscordStatusBadge } from "../src/status-badge.js";
 
@@ -126,6 +126,8 @@ class MockPiHarness {
   public readonly eventListeners = new Map<string, Array<(payload: unknown) => void>>();
   public readonly notifications: Array<{ msg: string; level?: string }> = [];
   public readonly statuses = new Map<string, string | undefined>();
+  public readonly sentMessages: Array<{ message: Record<string, unknown>; options?: Record<string, unknown> }> = [];
+  public readonly emittedEvents: Array<{ event: string; payload: unknown }> = [];
   public sessionId: string;
   public cwd: string;
   public branchEntries: any[] = [];
@@ -149,6 +151,9 @@ class MockPiHarness {
       unregisterMcpServer: (name) => {
         this.mcpServers.delete(name);
       },
+      sendMessage: (message, options) => {
+        this.sentMessages.push({ message, options });
+      },
       on: (event, handler) => {
         const list = this.listeners.get(event) ?? [];
         list.push(handler);
@@ -161,6 +166,7 @@ class MockPiHarness {
           this.eventListeners.set(event, list);
         },
         emit: (event, payload) => {
+          this.emittedEvents.push({ event, payload });
           for (const fn of this.eventListeners.get(event) ?? []) {
             fn(payload);
           }
@@ -399,6 +405,15 @@ test("pi-discord E2E + all failure modes", async () => {
       });
       assert.ok(hasAnsi(badgesMulti), "badges theme must include ANSI");
       assert.equal(stripAnsi(badgesMulti), " DISCORD  #general,#dev+1  ● 9 ");
+
+      const autoBadge = formatDiscordStatusBadge({
+        channelNames: ["general"],
+        unreadCount: 2,
+        mode: "auto",
+        theme: "mixed",
+      });
+      assert.ok(hasAnsi(autoBadge), "auto badge must include ANSI");
+      assert.equal(stripAnsi(autoBadge), " DISCORD  AUTO  #general ● 2");
 
       const plain = formatDiscordStatusBadge({
         channelNames: ["general"],
@@ -708,6 +723,251 @@ test("pi-discord E2E + all failure modes", async () => {
       const postAttachmentInbox = await harnessC.callTool("discord_inbox", {});
       assert.doesNotMatch(postAttachmentInbox.content[0].text, /Here is the test image|sample\.jpg|sample\.zip/);
       recordPass("e2e_attachment_send_native_and_mcp_zero_echo");
+
+      // E2E Scenario 10: Passive mode defaults (no unread toast spam, no auto-wake, 10-turn bot circuit breaker reset by human)
+      const harnessPassive = new MockPiHarness("ffffffff-ffff-4fff-8fff-fffffffffff1", baseDir);
+      const harnessAutoNative = new MockPiHarness("ffffffff-ffff-4fff-8fff-fffffffffff2", baseDir);
+      const harnessAutoAcp = new MockPiHarness("ffffffff-ffff-4fff-8fff-fffffffffff3", baseDir);
+      const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+      try {
+        createPiDiscordExtension({
+          baseDir,
+          env: { ...process.env },
+          autoSpawnHub: false,
+          pollIntervalMs: 30,
+          autoDebounceMs: 40,
+        })(harnessPassive.createApi());
+        await harnessPassive.emitHook("session_start");
+        await harnessPassive.runCommand("discord", "on ch-other --backfill 0");
+
+        const passiveStatus0 = JSON.parse((await harnessPassive.callTool("discord_status", {})).content[0].text);
+        assert.equal(passiveStatus0.mode, "passive", "default /discord on mode must be passive");
+        assert.deepEqual(passiveStatus0.allowedKinds, ["all"]);
+        assert.equal(passiveStatus0.botCircuitLimit, 10);
+
+        // 10 consecutive bot-only turns in passive mode succeed; 11th triggers circuit breaker until human speaks
+        for (let turn = 1; turn <= 10; turn += 1) {
+          transport.emitIncoming({
+            messageId: `pbot-${turn}`,
+            channelId: "ch-other",
+            authorId: "bot-colleague-999",
+            authorName: "ColleagueClaudeBot",
+            authorIsBot: true,
+            content: `Peer bot update #${turn}`,
+            attachments: [],
+            createdAt: Date.now() + 2000 + turn,
+          });
+          const before = await harnessPassive.emitHook("before_agent_start");
+          const msg = before.find((r) => r?.message?.content)?.message;
+          assert.ok(msg, `passive bot turn ${turn}/10 must be injected`);
+          await harnessPassive.emitHook("message_end", { message: { role: "custom", ...msg } });
+        }
+
+        // Wait a few poll ticks and confirm passive mode NEVER spams unread notify toasts or auto-wakes
+        await wait(100);
+        assert.equal(harnessPassive.sentMessages.length, 0, "passive mode must never trigger auto wakeup");
+        assert.equal(
+          harnessPassive.notifications.some((n) => /unread group message/i.test(n.msg)),
+          false,
+          "polling must not spam unread toast notifications",
+        );
+
+        // 11th bot-only message trips passive 10-turn circuit breaker
+        transport.emitIncoming({
+          messageId: "pbot-11",
+          channelId: "ch-other",
+          authorId: "bot-colleague-999",
+          authorName: "ColleagueClaudeBot",
+          authorIsBot: true,
+          content: "Peer bot update #11 (should be circuit-broken in passive)",
+          attachments: [],
+          createdAt: Date.now() + 3000,
+        });
+        const brokenBefore = await harnessPassive.emitHook("before_agent_start");
+        assert.equal(brokenBefore.find((r) => r?.message?.content), undefined, "11th consecutive bot turn in passive must be blocked by 10-turn breaker");
+        const brokenStatus = JSON.parse((await harnessPassive.callTool("discord_status", {})).content[0].text);
+        assert.equal(brokenStatus.botCircuitOpen, true);
+
+        // A human Discord message immediately resets the passive bot circuit breaker
+        transport.emitIncoming({
+          messageId: "phuman-reset",
+          channelId: "ch-other",
+          authorId: "human-colleague-888",
+          authorName: "Alice",
+          authorIsBot: false,
+          content: "Human stepping in to continue",
+          attachments: [],
+          createdAt: Date.now() + 3100,
+        });
+        const resumedBefore = await harnessPassive.emitHook("before_agent_start");
+        const resumedMsg = resumedBefore.find((r) => r?.message?.content)?.message;
+        assert.ok(resumedMsg, "human message must reset passive circuit breaker");
+        assert.match(resumedMsg.content, /Human stepping in to continue/);
+        await harnessPassive.emitHook("message_end", { message: { role: "custom", ...resumedMsg } });
+        const resetStatus = JSON.parse((await harnessPassive.callTool("discord_status", {})).content[0].text);
+        assert.equal(resetStatus.botCircuitOpen, false);
+        assert.equal(resetStatus.consecutiveBotTurns, 0);
+        recordPass("e2e_passive_no_notify_spam_and_10_turn_bot_circuit_breaker");
+
+        // E2E Scenario 11: Auto mode (native Pi) — noise ignored, kinds filter works, burst coalesced, unlimited bot turns
+        createPiDiscordExtension({
+          baseDir,
+          env: { ...process.env },
+          autoSpawnHub: false,
+          pollIntervalMs: 30,
+          autoDebounceMs: 40,
+        })(harnessAutoNative.createApi());
+        await harnessAutoNative.emitHook("session_start");
+        await harnessAutoNative.runCommand("discord", "on ch-other --backfill 0 --auto");
+
+        const autoStatus0 = JSON.parse((await harnessAutoNative.callTool("discord_status", {})).content[0].text);
+        assert.equal(autoStatus0.mode, "auto");
+        assert.equal(autoStatus0.botCircuitLimit, null, "auto mode must have unlimited bot turns");
+        assert.match(
+          (harnessAutoNative.statuses.get("pi-discord") ?? "").replace(/\x1b\[[0-9;]*m/g, ""),
+          /DISCORD\s+AUTO/,
+        );
+
+        // Failure mode: empty status_noise message must NOT trigger auto-wake
+        transport.emitIncoming({
+          messageId: "noise-empty-1",
+          channelId: "ch-other",
+          authorId: "bot-colleague-999",
+          authorName: "Orca",
+          authorIsBot: true,
+          content: "",
+          attachments: [],
+          createdAt: Date.now() + 4000,
+        });
+        await wait(120);
+        assert.equal(harnessAutoNative.sentMessages.length, 0, "empty status_noise must not wake auto mode");
+
+        // Message kind filtering: restrict to `mention` only -> normal message ignored, @bot or reply-to-bot wakes
+        await harnessAutoNative.runCommand("discord", "kinds mention");
+        transport.emitIncoming({
+          messageId: "auto-non-mention",
+          channelId: "ch-other",
+          authorId: "bot-colleague-999",
+          authorName: "ColleagueClaudeBot",
+          authorIsBot: true,
+          content: "General chatter without mentioning our bot",
+          attachments: [],
+          createdAt: Date.now() + 4100,
+        });
+        await wait(120);
+        assert.equal(harnessAutoNative.sentMessages.length, 0, "kinds=mention must ignore non-mention messages");
+
+        // Now send a peer bot @mention -> must wake native Pi via sendMessage({ triggerTurn: true })
+        transport.emitIncoming({
+          messageId: "auto-bot-mention",
+          channelId: "ch-other",
+          authorId: "bot-colleague-999",
+          authorName: "ColleagueClaudeBot",
+          authorIsBot: true,
+          content: "<@bot-self-100> please review the protocol draft",
+          attachments: [],
+          createdAt: Date.now() + 4200,
+        });
+        await wait(140);
+        assert.equal(harnessAutoNative.sentMessages.length, 1, "peer bot @mention must wake native Pi once");
+        assert.equal(harnessAutoNative.sentMessages[0]?.options?.triggerTurn, true);
+        // Same watermark must NOT re-trigger before cursor is consumed
+        await wait(120);
+        assert.equal(harnessAutoNative.sentMessages.length, 1, "same watermark must not double-trigger");
+        // Consume the turn via native hooks
+        const autoBefore = await harnessAutoNative.emitHook("before_agent_start");
+        const autoMsg = autoBefore.find((r) => r?.message?.content)?.message;
+        assert.ok(autoMsg, "auto turn must inject unread awareness");
+        assert.match(autoMsg.content, /please review the protocol draft/);
+        await harnessAutoNative.emitHook("message_end", { message: { role: "custom", ...autoMsg } });
+        recordPass("e2e_auto_mode_noise_filter_kinds_and_native_wakeup");
+
+        // Switch back to `kinds all` and verify 12 consecutive bot turns NEVER trip a circuit breaker in auto mode
+        await harnessAutoNative.runCommand("discord", "kinds all");
+        for (let turn = 1; turn <= 12; turn += 1) {
+          const prevWakes: number = harnessAutoNative.sentMessages.length;
+          transport.emitIncoming({
+            messageId: `auto-bot-unlimited-${turn}`,
+            channelId: "ch-other",
+            authorId: "bot-colleague-999",
+            authorName: "ColleagueClaudeBot",
+            authorIsBot: true,
+            content: `Autonomous bot2bot turn #${turn}`,
+            attachments: [],
+            createdAt: Date.now() + 5000 + turn,
+          });
+          await wait(120);
+          assert.equal(
+            harnessAutoNative.sentMessages.length,
+            prevWakes + 1,
+            `auto mode bot turn ${turn}/12 must wake without hitting any breaker`,
+          );
+          const b = await harnessAutoNative.emitHook("before_agent_start");
+          const m = b.find((r) => r?.message?.content)?.message;
+          assert.ok(m);
+          await harnessAutoNative.emitHook("message_end", { message: { role: "custom", ...m } });
+        }
+        const afterUnlimited = JSON.parse((await harnessAutoNative.callTool("discord_status", {})).content[0].text);
+        assert.equal(afterUnlimited.botCircuitOpen, false, "auto mode must never open bot circuit breaker");
+        assert.ok(afterUnlimited.consecutiveBotTurns >= 12);
+        recordPass("e2e_auto_mode_unlimited_bot_turns");
+
+        // E2E Scenario 12: Auto mode under pi-agy-acp direct runtime uses direct_deliver with replaceTag
+        createPiDiscordExtension({
+          baseDir,
+          env: { ...process.env },
+          autoSpawnHub: false,
+          pollIntervalMs: 30,
+          autoDebounceMs: 40,
+        })(harnessAutoAcp.createApi());
+        await harnessAutoAcp.emitHook("session_start");
+        // Simulate pi-agy-acp announcing direct runtime active
+        harnessAutoAcp.createApi().events?.emit(EXTERNAL_RUNTIME_EVENT, {
+          type: "direct_state",
+          runtimeId: "agy",
+          sessionId: harnessAutoAcp.sessionId,
+          active: true,
+          busy: false,
+          pendingCount: 0,
+        });
+        await harnessAutoAcp.runCommand("discord", "on ch-other --backfill 0");
+        await harnessAutoAcp.runCommand("discord", "mode auto");
+
+        // Burst two messages quickly -> debounced into a single direct_deliver
+        transport.emitIncoming({
+          messageId: "acp-auto-1",
+          channelId: "ch-other",
+          authorId: "bot-colleague-999",
+          authorName: "ColleagueClaudeBot",
+          authorIsBot: true,
+          content: "Part 1 of bot message",
+          attachments: [],
+          createdAt: Date.now() + 7000,
+        });
+        transport.emitIncoming({
+          messageId: "acp-auto-2",
+          channelId: "ch-other",
+          authorId: "bot-colleague-999",
+          authorName: "ColleagueClaudeBot",
+          authorIsBot: true,
+          content: "Part 2 of bot message",
+          attachments: [],
+          createdAt: Date.now() + 7010,
+        });
+        await wait(140);
+        const directDelivers = harnessAutoAcp.emittedEvents.filter(
+          (e) => e.event === EXTERNAL_RUNTIME_EVENT && (e.payload as any)?.type === "direct_deliver",
+        );
+        assert.equal(directDelivers.length, 1, "burst under pi-agy-acp must coalesce into 1 direct_deliver");
+        assert.equal((directDelivers[0]?.payload as any)?.runtimeId, "agy");
+        assert.equal((directDelivers[0]?.payload as any)?.replaceTag, "pi-discord:auto-turn");
+        assert.equal(harnessAutoAcp.sentMessages.length, 0, "when agy direct is active, must not fall back to native sendMessage");
+        recordPass("e2e_auto_mode_acp_direct_deliver_coalescing");
+      } finally {
+        await harnessPassive.emitHook("session_shutdown");
+        await harnessAutoNative.emitHook("session_shutdown");
+        await harnessAutoAcp.emitHook("session_shutdown");
+      }
     } finally {
       await harnessC.emitHook("session_shutdown");
       await harnessD.emitHook("session_shutdown");

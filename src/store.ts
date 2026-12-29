@@ -4,7 +4,15 @@
 import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import { ensurePrivateDir } from "./config.js";
+import {
+  DEFAULT_ALLOWED_KINDS,
+  DEFAULT_SESSION_MODE,
+  ensurePrivateDir,
+  normalizeMessageKinds,
+  normalizeSessionMode,
+  type DiscordMessageKind,
+  type DiscordSessionMode,
+} from "./config.js";
 
 export interface StoredChannel {
   channelId: string;
@@ -31,6 +39,8 @@ export interface StoredMessage {
   content: string;
   replyToId?: string;
   attachments: StoredAttachment[];
+  mentionsSelf?: boolean;
+  replyToSelf?: boolean;
   createdAt: number;
 }
 
@@ -38,9 +48,38 @@ export interface SessionBinding {
   boxId: string;
   currentSessionId: string;
   enabled: boolean;
+  mode: DiscordSessionMode;
+  allowedKinds: DiscordMessageKind[];
+  consecutiveBotTurns: number;
   channelIds: string[];
   defaultChannelId?: string;
   updatedAt: number;
+}
+
+export function isStatusNoiseMessage(msg: StoredMessage): boolean {
+  return !msg.content.trim() && msg.attachments.length === 0;
+}
+
+export function isMentionOfSelf(msg: StoredMessage, selfBotId?: string): boolean {
+  if (msg.mentionsSelf || msg.replyToSelf) return true;
+  if (!selfBotId) return false;
+  return msg.content.includes(`<@${selfBotId}>`) || msg.content.includes(`<@!${selfBotId}>`);
+}
+
+export function messageMatchesAllowedKinds(
+  msg: StoredMessage,
+  allowedKinds: readonly DiscordMessageKind[],
+  selfBotId?: string,
+): boolean {
+  if (isStatusNoiseMessage(msg)) return false;
+  if (allowedKinds.length === 0 || allowedKinds.includes("all")) return true;
+  for (const kind of allowedKinds) {
+    if (kind === "mention" && isMentionOfSelf(msg, selfBotId)) return true;
+    if (kind === "human" && !msg.authorIsBot) return true;
+    if (kind === "bot" && msg.authorIsBot) return true;
+    if (kind === "attachment" && msg.attachments.length > 0) return true;
+  }
+  return false;
 }
 
 export interface CursorWatermark {
@@ -109,7 +148,17 @@ export class DiscordStore {
           last_presented_id TEXT NOT NULL,
           PRIMARY KEY (box_id, channel_id)
         );
+        CREATE TABLE IF NOT EXISTS self_sent_messages (
+          message_id TEXT PRIMARY KEY,
+          channel_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
       `);
+      this.ensureColumn("messages", "mentions_self", "INTEGER NOT NULL DEFAULT 0");
+      this.ensureColumn("messages", "reply_to_self", "INTEGER NOT NULL DEFAULT 0");
+      this.ensureColumn("session_bindings", "mode", "TEXT NOT NULL DEFAULT 'passive'");
+      this.ensureColumn("session_bindings", "allowed_kinds_json", `TEXT NOT NULL DEFAULT '["all"]'`);
+      this.ensureColumn("session_bindings", "consecutive_bot_turns", "INTEGER NOT NULL DEFAULT 0");
     } catch (err) {
       this.db.close();
       throw err;
@@ -118,6 +167,28 @@ export class DiscordStore {
 
   close(): void {
     this.db.close();
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    if (cols.some((c) => c.name === column)) return;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
+
+  recordSelfSentMessage(messageId: string, channelId: string, createdAt = Date.now()): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO self_sent_messages (message_id, channel_id, created_at)
+         VALUES (?, ?, ?)`,
+      )
+      .run(messageId, channelId, createdAt);
+  }
+
+  isSelfSentMessage(messageId: string): boolean {
+    const row = this.db
+      .prepare("SELECT 1 FROM self_sent_messages WHERE message_id = ?")
+      .get(messageId);
+    return Boolean(row);
   }
 
   private tx<T>(fn: () => T): T {
@@ -185,8 +256,8 @@ export class DiscordStore {
     const res = this.db
       .prepare(
         `INSERT OR IGNORE INTO messages
-          (message_id, channel_id, thread_id, author_id, author_name, author_is_bot, content, reply_to_id, attachments_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          (message_id, channel_id, thread_id, author_id, author_name, author_is_bot, content, reply_to_id, attachments_json, mentions_self, reply_to_self, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         msg.messageId,
@@ -198,6 +269,8 @@ export class DiscordStore {
         msg.content,
         msg.replyToId ?? null,
         JSON.stringify(msg.attachments ?? []),
+        msg.mentionsSelf ? 1 : 0,
+        msg.replyToSelf ? 1 : 0,
         msg.createdAt,
       );
     return Number(res.changes) > 0;
@@ -262,7 +335,7 @@ export class DiscordStore {
   getSessionBinding(boxId: string): SessionBinding | undefined {
     const row = this.db
       .prepare(
-        "SELECT box_id, current_session_id, enabled, channels_json, default_channel_id, updated_at FROM session_bindings WHERE box_id = ?",
+        "SELECT box_id, current_session_id, enabled, mode, allowed_kinds_json, consecutive_bot_turns, channels_json, default_channel_id, updated_at FROM session_bindings WHERE box_id = ?",
       )
       .get(boxId) as Record<string, unknown> | undefined;
     if (!row) return undefined;
@@ -270,6 +343,9 @@ export class DiscordStore {
       boxId: String(row.box_id),
       currentSessionId: String(row.current_session_id),
       enabled: Number(row.enabled) === 1,
+      mode: normalizeSessionMode(row.mode, DEFAULT_SESSION_MODE),
+      allowedKinds: normalizeMessageKinds(parseStringArray(row.allowed_kinds_json)),
+      consecutiveBotTurns: Math.max(0, Number(row.consecutive_bot_turns ?? 0) || 0),
       channelIds: parseStringArray(row.channels_json),
       defaultChannelId: row.default_channel_id ? String(row.default_channel_id) : undefined,
       updatedAt: Number(row.updated_at),
@@ -279,33 +355,71 @@ export class DiscordStore {
   setSessionBinding(
     boxId: string,
     sessionId: string,
-    state: { enabled: boolean; channelIds: string[]; defaultChannelId?: string },
+    state: {
+      enabled: boolean;
+      channelIds: string[];
+      defaultChannelId?: string;
+      mode?: DiscordSessionMode;
+      allowedKinds?: DiscordMessageKind[];
+      consecutiveBotTurns?: number;
+    },
   ): SessionBinding {
     const now = Date.now();
+    const existing = this.getSessionBinding(boxId);
     const deduped = [...new Set(state.channelIds)];
     const defaultCh = state.defaultChannelId && deduped.includes(state.defaultChannelId)
       ? state.defaultChannelId
       : deduped[0];
+    const mode = normalizeSessionMode(state.mode ?? existing?.mode, DEFAULT_SESSION_MODE);
+    const allowedKinds = state.allowedKinds
+      ? normalizeMessageKinds(state.allowedKinds)
+      : existing?.allowedKinds ?? [...DEFAULT_ALLOWED_KINDS];
+    const consecutiveBotTurns = Math.max(
+      0,
+      state.consecutiveBotTurns !== undefined ? state.consecutiveBotTurns : existing?.consecutiveBotTurns ?? 0,
+    );
     this.db
       .prepare(
-        `INSERT INTO session_bindings (box_id, current_session_id, enabled, channels_json, default_channel_id, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO session_bindings (box_id, current_session_id, enabled, mode, allowed_kinds_json, consecutive_bot_turns, channels_json, default_channel_id, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(box_id) DO UPDATE SET
            current_session_id = excluded.current_session_id,
            enabled = excluded.enabled,
+           mode = excluded.mode,
+           allowed_kinds_json = excluded.allowed_kinds_json,
+           consecutive_bot_turns = excluded.consecutive_bot_turns,
            channels_json = excluded.channels_json,
            default_channel_id = excluded.default_channel_id,
            updated_at = excluded.updated_at`,
       )
-      .run(boxId, sessionId, state.enabled ? 1 : 0, JSON.stringify(deduped), defaultCh ?? null, now);
+      .run(
+        boxId,
+        sessionId,
+        state.enabled ? 1 : 0,
+        mode,
+        JSON.stringify(allowedKinds),
+        consecutiveBotTurns,
+        JSON.stringify(deduped),
+        defaultCh ?? null,
+        now,
+      );
     return {
       boxId,
       currentSessionId: sessionId,
       enabled: state.enabled,
+      mode,
+      allowedKinds,
+      consecutiveBotTurns,
       channelIds: deduped,
       defaultChannelId: defaultCh,
       updatedAt: now,
     };
+  }
+
+  setConsecutiveBotTurns(boxId: string, count: number): void {
+    this.db
+      .prepare("UPDATE session_bindings SET consecutive_bot_turns = ?, updated_at = ? WHERE box_id = ?")
+      .run(Math.max(0, Math.floor(count)), Date.now(), boxId);
   }
 
   /**
@@ -463,6 +577,7 @@ export class DiscordStore {
   pruneOldMessages(retentionDays: number): number {
     const cutoff = Date.now() - Math.max(1, retentionDays) * 86_400_000;
     const res = this.db.prepare("DELETE FROM messages WHERE created_at < ?").run(cutoff);
+    this.db.prepare("DELETE FROM self_sent_messages WHERE created_at < ?").run(cutoff);
     return Number(res.changes);
   }
 
@@ -514,6 +629,8 @@ function rowToMessage(row: Record<string, unknown>): StoredMessage {
     content: String(row.content),
     replyToId: row.reply_to_id ? String(row.reply_to_id) : undefined,
     attachments,
+    mentionsSelf: Number(row.mentions_self ?? 0) === 1,
+    replyToSelf: Number(row.reply_to_self ?? 0) === 1,
     createdAt: Number(row.created_at),
   };
 }

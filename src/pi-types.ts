@@ -69,6 +69,10 @@ export interface ExtensionAPI {
   registerCommand: (name: string, definition: ExtensionCommandDefinition) => void;
   registerMcpServer?: (name: string, config: RegisteredMcpServer) => void;
   unregisterMcpServer?: (name: string) => void;
+  sendMessage?: (
+    message: { customType: string; content: string; display?: boolean; details?: unknown },
+    options?: { deliverAs?: "followUp" | "steer"; triggerTurn?: boolean },
+  ) => void;
   on: (event: string, handler: (...args: any[]) => any) => void;
   events?: ExtensionEventsBus;
 }
